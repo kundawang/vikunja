@@ -508,6 +508,78 @@ func buildParentSearchCondition(search string) builder.Cond {
 	return cond
 }
 
+// buildMembershipCond builds the WHERE condition deciding which tasks are part of
+// the result set: project/favorites scope, search and parsed filters. Shared by
+// Search and the per-bucket task counts so both always agree on what a visible
+// task is. A nil cond (with nil err) means the scope is empty and matches nothing.
+//
+// dropInScopeFavoritesArm removes the favorites arm without changing membership —
+// the caller checked every favorite is already covered by the project scope.
+// ParadeDB relevance ranking requires that simpler query shape.
+func (d *dbTaskSearcher) buildMembershipCond(opts *taskSearchOptions, dropInScopeFavoritesArm bool) (cond, favoritesCond builder.Cond, err error) {
+	filterCond, err := convertFiltersToDBFilterCond(opts.parsedFilters, opts.filterIncludeNulls)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// Then return all tasks for that projects
+	var where builder.Cond
+
+	searchIndex := getTaskIndexFromSearchString(opts.search)
+	searchID := getTaskIDFromSearchString(opts.search)
+	if opts.search != "" {
+		// With the fuzzy cast the relevance score is a constant sum, not BM25: each
+		// query word matching a field adds 1.0 (exact/prefix) or 0.5 (one edit away),
+		// times the field's boost. Boosting titles 1.5x keeps "more matched words
+		// wins": two description words (2.0) still beat a single title word (1.5),
+		// the boost only decides between tasks matching the same number of words.
+		where = db.MultiFieldSearchWithBoosts([]string{"title", "description"}, []float64{1.5, 1}, opts.search, "tasks")
+
+		if searchIndex > 0 {
+			where = builder.Or(where, builder.Eq{"tasks.`index`": searchIndex})
+		}
+
+		if searchID > 0 {
+			where = builder.Or(where, builder.Eq{"tasks.id": searchID})
+		}
+	}
+
+	var projectIDCond builder.Cond
+	if len(opts.projectIDs) > 0 {
+		projectIDCond = builder.In("tasks.project_id", opts.projectIDs)
+	}
+
+	if d.hasFavoritesProject && !dropInScopeFavoritesArm {
+		// Favorites outlive project access, so this arm needs its own access check.
+		favoritesAccessible, err := accessibleProjectIDsCond(d.s, d.a, "tasks.project_id")
+		if err != nil {
+			return nil, nil, err
+		}
+
+		// All favorite tasks for that user
+		favCond := builder.
+			Select("entity_id").
+			From("favorites").
+			Where(
+				builder.And(
+					builder.Eq{"user_id": d.a.GetID()},
+					builder.Eq{"kind": FavoriteKindTask},
+				))
+
+		favoritesCond = builder.And(
+			builder.In("tasks.id", favCond),
+			favoritesAccessible,
+		)
+	}
+
+	// xorm drops nil conds, so without either arm the query would span every task.
+	if projectIDCond == nil && favoritesCond == nil {
+		return nil, nil, nil
+	}
+
+	return builder.And(builder.Or(projectIDCond, favoritesCond), where, filterCond), favoritesCond, nil
+}
+
 //nolint:gocyclo
 func (d *dbTaskSearcher) Search(opts *taskSearchOptions) (tasks []*Task, totalCount int64, err error) {
 
@@ -532,32 +604,8 @@ func (d *dbTaskSearcher) Search(opts *taskSearchOptions) (tasks []*Task, totalCo
 		}
 	}
 
-	filterCond, err := convertFiltersToDBFilterCond(opts.parsedFilters, opts.filterIncludeNulls)
-	if err != nil {
-		return nil, 0, err
-	}
-
-	// Then return all tasks for that projects
-	var where builder.Cond
-
 	searchIndex := getTaskIndexFromSearchString(opts.search)
 	searchID := getTaskIDFromSearchString(opts.search)
-	if opts.search != "" {
-		// With the fuzzy cast the relevance score is a constant sum, not BM25: each
-		// query word matching a field adds 1.0 (exact/prefix) or 0.5 (one edit away),
-		// times the field's boost. Boosting titles 1.5x keeps "more matched words
-		// wins": two description words (2.0) still beat a single title word (1.5),
-		// the boost only decides between tasks matching the same number of words.
-		where = db.MultiFieldSearchWithBoosts([]string{"title", "description"}, []float64{1.5, 1}, opts.search, "tasks")
-
-		if searchIndex > 0 {
-			where = builder.Or(where, builder.Eq{"tasks.`index`": searchIndex})
-		}
-
-		if searchID > 0 {
-			where = builder.Or(where, builder.Eq{"tasks.id": searchID})
-		}
-	}
 
 	relevanceSortRequested := false
 	for _, param := range opts.sortby {
@@ -584,69 +632,45 @@ func (d *dbTaskSearcher) Search(opts *taskSearchOptions) (tasks []*Task, totalCo
 		searchID == 0 &&
 		(!opts.userProvidedSort || relevanceSortRequested)
 
-	var projectIDCond builder.Cond
-	var favoritesCond builder.Cond
-	if len(opts.projectIDs) > 0 {
-		projectIDCond = builder.In("tasks.project_id", opts.projectIDs)
-	}
-
-	if d.hasFavoritesProject {
-		// Favorites outlive project access, so this arm needs its own access check.
+	// pdb.score also rejects the favorites arm (`OR tasks.id IN (<subquery>)`).
+	// On an all-projects scope that arm is usually redundant — every favorited
+	// task already lives in one of the user's projects — so drop it and keep
+	// relevance ranking. Only favorites outside the scope (e.g. in projects the
+	// user lost access to) need the arm and keep the default, unranked ordering.
+	dropInScopeFavoritesArm := false
+	if d.hasFavoritesProject && wantsRelevanceRanking && len(opts.projectIDs) > 0 {
 		favoritesAccessible, err := accessibleProjectIDsCond(d.s, d.a, "tasks.project_id")
 		if err != nil {
 			return nil, 0, err
 		}
 
-		addFavoritesCond := true
-		if wantsRelevanceRanking && len(opts.projectIDs) > 0 {
-			// pdb.score also rejects the favorites arm (`OR tasks.id IN (<subquery>)`).
-			// On an all-projects scope that arm is usually redundant — every favorited
-			// task already lives in one of the user's projects — so drop it and keep
-			// relevance ranking. Only favorites outside the scope (e.g. in projects the
-			// user lost access to) need the arm and keep the default, unranked ordering.
-			var hasOutOfScopeFavorites bool
-			hasOutOfScopeFavorites, err = d.s.
-				Table("favorites").
-				Join("INNER", "tasks", "tasks.id = favorites.entity_id").
-				Where(builder.And(
-					builder.Eq{"favorites.user_id": d.a.GetID()},
-					builder.Eq{"favorites.kind": FavoriteKindTask},
-					builder.NotIn("tasks.project_id", opts.projectIDs),
-					taskNotDeletedCond("tasks"),
-					favoritesAccessible,
-				)).
-				Exist()
-			if err != nil {
-				return nil, 0, err
-			}
-			addFavoritesCond = hasOutOfScopeFavorites
-		}
-
-		if addFavoritesCond {
-			// All favorite tasks for that user
-			favCond := builder.
-				Select("entity_id").
-				From("favorites").
-				Where(
-					builder.And(
-						builder.Eq{"user_id": d.a.GetID()},
-						builder.Eq{"kind": FavoriteKindTask},
-					))
-
-			favoritesCond = builder.And(
-				builder.In("tasks.id", favCond),
+		var hasOutOfScopeFavorites bool
+		hasOutOfScopeFavorites, err = d.s.
+			Table("favorites").
+			Join("INNER", "tasks", "tasks.id = favorites.entity_id").
+			Where(builder.And(
+				builder.Eq{"favorites.user_id": d.a.GetID()},
+				builder.Eq{"favorites.kind": FavoriteKindTask},
+				builder.NotIn("tasks.project_id", opts.projectIDs),
+				taskNotDeletedCond("tasks"),
 				favoritesAccessible,
-			)
+			)).
+			Exist()
+		if err != nil {
+			return nil, 0, err
 		}
+		dropInScopeFavoritesArm = !hasOutOfScopeFavorites
 	}
 
-	// xorm drops nil conds, so without either arm the query would span every task.
-	if projectIDCond == nil && favoritesCond == nil {
+	cond, favoritesCond, err := d.buildMembershipCond(opts, dropInScopeFavoritesArm)
+	if err != nil {
+		return nil, 0, err
+	}
+	if cond == nil {
 		return []*Task{}, 0, nil
 	}
 
 	limit, start := getLimitFromPageIndex(opts.page, opts.perPage)
-	cond := builder.And(builder.Or(projectIDCond, favoritesCond), where, filterCond)
 
 	// When the favorites arm is still part of the query (Favorites view, or
 	// out-of-scope favorites exist), its shape is unsupported — stay unranked.

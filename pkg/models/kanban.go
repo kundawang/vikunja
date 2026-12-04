@@ -104,17 +104,21 @@ func getDefaultBucketID(s *xorm.Session, view *ProjectView) (bucketID int64, err
 
 // ReadAll returns all manual buckets for a certain project
 // @Summary Get all kanban buckets of a project
-// @Description Returns all kanban buckets which belong to that project. Buckets are always sorted by their `position` in ascending order. To get all buckets with their tasks, use the tasks endpoint with a kanban view.
+// @Description Returns all kanban buckets which belong to that project. Buckets are always sorted by their `position` in ascending order. Each bucket's `count` contains the number of visible tasks in it, matching the tasks endpoint of the same view (filters and search apply to the count as well). To get all buckets with their tasks, use the tasks endpoint with a kanban view.
 // @tags project
 // @Accept json
 // @Produce json
 // @Security JWTKeyAuth
 // @Param id path int true "Project ID"
 // @Param view path int true "Project view ID"
+// @Param s query string false "Search tasks by task text. Only matching tasks are counted."
+// @Param filter query string false "The filter query to match tasks by. Only matching tasks are counted. Check out https://vikunja.io/docs/filters for a full explanation of the feature."
+// @Param filter_timezone query string false "The time zone which should be used for date match (statements like "now" resolve to different actual times)"
+// @Param filter_include_nulls query string false "If set to true the count will include filtered fields whose value is set to `null`. Available values are `true` or `false`. Defaults to `false`."
 // @Success 200 {array} models.Bucket "The buckets"
 // @Failure 500 {object} models.Message "Internal server error"
 // @Router /projects/{id}/views/{view}/buckets [get]
-func (b *Bucket) ReadAll(s *xorm.Session, auth web.Auth, _ string, _ int, _ int) (result interface{}, resultCount int, numberOfTotalItems int64, err error) {
+func (b *Bucket) ReadAll(s *xorm.Session, auth web.Auth, search string, _ int, _ int) (result interface{}, resultCount int, numberOfTotalItems int64, err error) {
 
 	view, err := GetProjectViewByIDAndProject(s, b.ProjectViewID, b.ProjectID)
 	if err != nil {
@@ -155,7 +159,144 @@ func (b *Bucket) ReadAll(s *xorm.Session, auth web.Auth, _ string, _ int, _ int)
 		}
 	}
 
+	err = setBucketTaskCounts(s, auth, view, buckets, &b.TaskCollection, search)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+
 	return buckets, len(buckets), int64(len(buckets)), nil
+}
+
+// setBucketTaskCounts fills every bucket's Count with the number of tasks the
+// view's task query returns for it, so the bucket list and the task list of the
+// same view always agree. All buckets are counted with a single grouped query
+// instead of one task query per bucket.
+func setBucketTaskCounts(s *xorm.Session, auth web.Auth, view *ProjectView, buckets []*Bucket, tf *TaskCollection, search string) (err error) {
+	if len(buckets) == 0 {
+		return nil
+	}
+
+	// Mirror the filter handling of TaskCollection.ReadAll so the counts match
+	// the tasks endpoint of the same view. Only the filter fields are relevant
+	// for counting, sorting and expansion do not change membership.
+	filterCollection := &TaskCollection{
+		Filter:             tf.Filter,
+		FilterTimezone:     tf.FilterTimezone,
+		FilterIncludeNulls: tf.FilterIncludeNulls,
+	}
+
+	projects := []*Project{{ID: view.ProjectID}}
+	if GetSavedFilterIDFromProjectID(view.ProjectID) > 0 {
+		sf, err := GetSavedFilterSimpleByID(s, GetSavedFilterIDFromProjectID(view.ProjectID))
+		if err != nil {
+			return err
+		}
+		savedFilterCollection := sf.getTaskCollection()
+		savedFilterCollection.mergeRequestFilter(filterCollection)
+		filterCollection = savedFilterCollection
+		if sf.Filters.Search != "" {
+			search = sf.Filters.Search
+		}
+
+		// A saved filter spans every project the user can access; archived
+		// projects are excluded here just like in the task query.
+		projects, _, _, err = getRawProjectsForUser(
+			s,
+			&projectOptions{
+				user: &user.User{ID: auth.GetID()},
+				page: -1,
+			},
+		)
+		if err != nil {
+			return err
+		}
+	}
+
+	if view.Filter != nil {
+		if view.Filter.Filter != "" {
+			if filterCollection.Filter != "" {
+				filterCollection.Filter = "(" + filterCollection.Filter + ") && (" + view.Filter.Filter + ")"
+			} else {
+				filterCollection.Filter = view.Filter.Filter
+			}
+		}
+
+		if view.Filter.FilterTimezone != "" {
+			filterCollection.FilterTimezone = view.Filter.FilterTimezone
+		}
+
+		if view.Filter.Search != "" {
+			search = view.Filter.Search
+		}
+
+		if view.Filter.FilterIncludeNulls {
+			filterCollection.FilterIncludeNulls = true
+		}
+	}
+
+	opts, err := getTaskFilterOptsFromCollection(filterCollection, view)
+	if err != nil {
+		return err
+	}
+	opts.search = search
+
+	counts, err := getBucketTaskCounts(s, view, projects, opts, auth)
+	if err != nil {
+		return err
+	}
+
+	for _, bucket := range buckets {
+		bucket.Count = counts[bucket.ID]
+	}
+	return nil
+}
+
+// getBucketTaskCounts counts the visible tasks of every bucket of the view with
+// one grouped query. The membership condition is the same one the task search
+// uses, so the counts match the view's task list exactly — done tasks, filters,
+// archived projects and the user's permissions included.
+func getBucketTaskCounts(s *xorm.Session, view *ProjectView, projects []*Project, opts *taskSearchOptions, auth web.Auth) (counts map[int64]int64, err error) {
+	counts = make(map[int64]int64)
+	if len(projects) == 0 {
+		return counts, nil
+	}
+
+	var hasFavoritesProject bool
+	opts.projectIDs, hasFavoritesProject = getProjectIDsFromProjects(projects)
+
+	searcher := &dbTaskSearcher{
+		s:                   s,
+		a:                   auth,
+		hasFavoritesProject: hasFavoritesProject,
+	}
+	cond, _, err := searcher.buildMembershipCond(opts, false)
+	if err != nil {
+		return nil, err
+	}
+	if cond == nil {
+		return counts, nil
+	}
+
+	type bucketCount struct {
+		BucketID int64 `xorm:"bucket_id"`
+		Count    int64 `xorm:"count"`
+	}
+	bucketCounts := []*bucketCount{}
+	err = s.Table("tasks").
+		Join("INNER", "task_buckets", "task_buckets.task_id = tasks.id AND task_buckets.project_view_id = ?", view.ID).
+		Where(cond).
+		And(taskNotDeletedCond("tasks")).
+		GroupBy("task_buckets.bucket_id").
+		Select("task_buckets.bucket_id, COUNT(tasks.id) AS count").
+		Find(&bucketCounts)
+	if err != nil {
+		return nil, err
+	}
+
+	for _, bc := range bucketCounts {
+		counts[bc.BucketID] = bc.Count
+	}
+	return counts, nil
 }
 
 func GetTasksInBucketsForView(s *xorm.Session, view *ProjectView, projects []*Project, opts *taskSearchOptions, auth web.Auth) (bucketsWithTasks []*Bucket, err error) {

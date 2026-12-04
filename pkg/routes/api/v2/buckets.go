@@ -45,7 +45,7 @@ func RegisterBucketRoutes(api huma.API) {
 	Register(api, huma.Operation{
 		OperationID: "buckets-list",
 		Summary:     "List the buckets of a kanban view",
-		Description: "Returns all kanban buckets of a project view, ordered by position. Requires read access to the project. The list is not paginated by the server but is returned in the standard list envelope. To get the buckets together with their tasks, use the buckets/tasks endpoint instead.",
+		Description: "Returns all kanban buckets of a project view, ordered by position. Requires read access to the project. Each bucket's count is the number of visible tasks in it, matching the view's tasks endpoint; filter and q narrow which tasks are counted. The list is not paginated by the server but is returned in the standard list envelope. To get the buckets together with their tasks, use the buckets/tasks endpoint instead.",
 		Method:      http.MethodGet,
 		Path:        "/projects/{project}/views/{view}/buckets",
 		Tags:        tags,
@@ -85,12 +85,19 @@ func bucketsList(ctx context.Context, in *struct {
 	ProjectID int64 `path:"project"`
 	ViewID    int64 `path:"view"`
 	ListParams
+	Filter             string `query:"filter" doc:"Filter query to match tasks by, e.g. \"done = false && due_date < now+7d\". Only matching tasks are counted in each bucket's count. Combine conditions with && or || (not and/or) and group them with parentheses. Operators: =, !=, >, >=, <, <=, like, in, not in. See https://vikunja.io/docs/filters."`
+	FilterTimezone     string `query:"filter_timezone" doc:"Timezone used to resolve relative date filters like \"now\"."`
+	FilterIncludeNulls bool   `query:"filter_include_nulls" doc:"If true, also count tasks whose filtered field is null."`
 }) (*bucketListBody, error) {
 	a, err := authFromCtx(ctx)
 	if err != nil {
 		return nil, err
 	}
-	result, _, total, err := handler.DoReadAll(ctx, &models.Bucket{ProjectID: in.ProjectID, ProjectViewID: in.ViewID}, a, in.Q, in.Page, in.PerPage)
+	bucket := &models.Bucket{ProjectID: in.ProjectID, ProjectViewID: in.ViewID}
+	bucket.Filter = in.Filter
+	bucket.FilterTimezone = in.FilterTimezone
+	bucket.FilterIncludeNulls = in.FilterIncludeNulls
+	result, _, total, err := handler.DoReadAll(ctx, bucket, a, in.Q, in.Page, in.PerPage)
 	if err != nil {
 		return nil, translateDomainError(err)
 	}

@@ -23,6 +23,7 @@ import (
 
 	"code.vikunja.io/api/pkg/db"
 	"code.vikunja.io/api/pkg/user"
+	"code.vikunja.io/api/pkg/web"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -151,6 +152,66 @@ func TestBucket_ReadAll(t *testing.T) {
 		assert.Len(t, buckets, 1)
 		assert.NotNil(t, buckets[0].CreatedBy)
 		assert.Equal(t, int64(-2), buckets[0].CreatedByID)
+	})
+	t.Run("counts match the tasks endpoint", func(t *testing.T) {
+		db.LoadAndAssertFixtures(t)
+		s := db.NewSession()
+		defer s.Close()
+
+		// user 1 owns project 1 (admin), user 2 gets read-only access
+		_, err := s.Insert(&ProjectUser{UserID: 2, ProjectID: 1, Permission: PermissionRead})
+		require.NoError(t, err)
+
+		// A soft-deleted task with a bucket row must not be counted
+		_, err = s.Insert(&TaskBucket{TaskID: 51, ProjectViewID: 4, BucketID: 1})
+		require.NoError(t, err)
+
+		assertCountsMatchTasksEndpoint := func(t *testing.T, auth web.Auth, projectID, viewID int64, filter string, expected map[int64]int64) {
+			bucketList := &Bucket{ProjectID: projectID, ProjectViewID: viewID}
+			bucketList.Filter = filter
+			bucketsInterface, _, _, err := bucketList.ReadAll(s, auth, "", 0, 0)
+			require.NoError(t, err)
+			buckets := bucketsInterface.([]*Bucket)
+
+			taskList := &TaskCollection{ProjectID: projectID, ProjectViewID: viewID, Filter: filter}
+			tasksInterface, _, _, err := taskList.ReadAll(s, auth, "", -1, 0)
+			require.NoError(t, err)
+			bucketsWithTasks := tasksInterface.([]*Bucket)
+
+			countsFromTasks := make(map[int64]int64, len(bucketsWithTasks))
+			for _, b := range bucketsWithTasks {
+				countsFromTasks[b.ID] = b.Count
+			}
+
+			require.Len(t, buckets, len(expected))
+			for _, b := range buckets {
+				assert.Equal(t, expected[b.ID], b.Count, "bucket %d count", b.ID)
+				assert.Equal(t, countsFromTasks[b.ID], b.Count, "bucket %d count differs from tasks endpoint", b.ID)
+			}
+		}
+
+		owner := &user.User{ID: 1}
+		reader := &user.User{ID: 2}
+
+		allTasks := map[int64]int64{1: 11, 2: 3, 3: 4}
+		onlyDone := map[int64]int64{1: 0, 2: 0, 3: 1}
+		prioritized := map[int64]int64{1: 0, 2: 2, 3: 0}
+
+		t.Run("owner without filter", func(t *testing.T) {
+			assertCountsMatchTasksEndpoint(t, owner, 1, 4, "", allTasks)
+		})
+		t.Run("read-only user without filter", func(t *testing.T) {
+			assertCountsMatchTasksEndpoint(t, reader, 1, 4, "", allTasks)
+		})
+		t.Run("owner with filter", func(t *testing.T) {
+			assertCountsMatchTasksEndpoint(t, owner, 1, 4, "done = true", onlyDone)
+		})
+		t.Run("read-only user with filter", func(t *testing.T) {
+			assertCountsMatchTasksEndpoint(t, reader, 1, 4, "priority > 0", prioritized)
+		})
+		t.Run("archived project", func(t *testing.T) {
+			assertCountsMatchTasksEndpoint(t, owner, 21, 84, "", map[int64]int64{19: 1})
+		})
 	})
 	t.Run("filter mode bucket search does not leak into other buckets", func(t *testing.T) {
 		db.LoadAndAssertFixtures(t)

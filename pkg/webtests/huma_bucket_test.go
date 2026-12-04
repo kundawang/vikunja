@@ -19,6 +19,7 @@ package webtests
 import (
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"testing"
 
 	"code.vikunja.io/api/pkg/db"
@@ -120,6 +121,66 @@ func TestHumaBucket(t *testing.T) {
 			_, err := forbidden.testReadAllWithUser(nil, nil)
 			require.Error(t, err)
 			assert.Equal(t, http.StatusForbidden, getHTTPErrorCode(err))
+		})
+		t.Run("Counts match the tasks endpoint", func(t *testing.T) {
+			// testuser2 gets read-only access to project 1 (owned by testuser1),
+			// so the same view is checked with two users of different permissions.
+			s := db.NewSession()
+			_, err := s.Insert(&models.ProjectUser{UserID: testuser2.ID, ProjectID: 1, Permission: models.PermissionRead})
+			require.NoError(t, err)
+			require.NoError(t, s.Commit())
+			s.Close()
+			t.Cleanup(func() {
+				cs := db.NewSession()
+				defer cs.Close()
+				_, err := cs.Where("user_id = ? AND project_id = ?", testuser2.ID, 1).Delete(&models.ProjectUser{})
+				require.NoError(t, err)
+				require.NoError(t, cs.Commit())
+			})
+
+			countsFrom := func(t *testing.T, body []byte) map[int64]int64 {
+				t.Helper()
+				var resp struct {
+					Items []struct {
+						ID    int64 `json:"id"`
+						Count int64 `json:"count"`
+					} `json:"items"`
+				}
+				require.NoError(t, json.Unmarshal(body, &resp), "body must be a paginated envelope: %s", string(body))
+				counts := make(map[int64]int64, len(resp.Items))
+				for _, it := range resp.Items {
+					counts[it.ID] = it.Count
+				}
+				return counts
+			}
+
+			assertCounts := func(t *testing.T, tok, query string, expected map[int64]int64) {
+				t.Helper()
+				rec := humaRequest(t, owned.e, http.MethodGet, "/api/v2/projects/1/views/4/buckets"+query, "", tok, "")
+				require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
+				assert.Equal(t, expected, countsFrom(t, rec.Body.Bytes()), "bucket list counts")
+
+				rec = humaRequest(t, owned.e, http.MethodGet, "/api/v2/projects/1/views/4/buckets/tasks"+query, "", tok, "")
+				require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
+				assert.Equal(t, expected, countsFrom(t, rec.Body.Bytes()), "buckets/tasks counts")
+			}
+
+			allTasks := map[int64]int64{1: 11, 2: 3, 3: 4}
+			onlyDone := map[int64]int64{1: 0, 2: 0, 3: 1}
+			filter := "?filter=" + url.QueryEscape("done = true")
+
+			t.Run("owner without filter", func(t *testing.T) {
+				assertCounts(t, humaTokenFor(t, &testuser1), "", allTasks)
+			})
+			t.Run("read-only user without filter", func(t *testing.T) {
+				assertCounts(t, humaTokenFor(t, &testuser2), "", allTasks)
+			})
+			t.Run("owner with filter", func(t *testing.T) {
+				assertCounts(t, humaTokenFor(t, &testuser1), filter, onlyDone)
+			})
+			t.Run("read-only user with filter", func(t *testing.T) {
+				assertCounts(t, humaTokenFor(t, &testuser2), filter, onlyDone)
+			})
 		})
 	})
 
