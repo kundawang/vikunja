@@ -974,6 +974,43 @@ func (err ErrTaskIsNotInTrash) HTTPError() web.HTTPError {
 	}
 }
 
+// ErrTaskIdempotencyKeyConflict is returned when an Idempotency-Key is reused
+// in a project with request content whose hash differs from the content of the
+// original request that claimed the key. The existing task identity is carried
+// in Details so clients can identify the conflicting creation.
+type ErrTaskIdempotencyKeyConflict struct {
+	ProjectID int64
+	Key       string
+	TaskID    int64
+}
+
+// IsErrTaskIdempotencyKeyConflict checks if an error is a ErrTaskIdempotencyKeyConflict.
+func IsErrTaskIdempotencyKeyConflict(err error) bool {
+	var conflict ErrTaskIdempotencyKeyConflict
+	return errors.As(err, &conflict)
+}
+
+func (err ErrTaskIdempotencyKeyConflict) Error() string {
+	return fmt.Sprintf("Idempotency key %q in project %d was already used with different content [existing task ID: %d]", err.Key, err.ProjectID, err.TaskID)
+}
+
+// ErrCodeTaskIdempotencyKeyConflict holds the unique world-error code of this error.
+const ErrCodeTaskIdempotencyKeyConflict = 4043
+
+// HTTPError holds the http error description.
+func (err ErrTaskIdempotencyKeyConflict) HTTPError() web.HTTPError {
+	return web.HTTPError{
+		HTTPCode: http.StatusConflict,
+		Code:     ErrCodeTaskIdempotencyKeyConflict,
+		Message:  "The Idempotency-Key was already used for this project with a different request payload.",
+		Details: map[string]any{
+			"project_id":       err.ProjectID,
+			"idempotency_key":  err.Key,
+			"existing_task_id": err.TaskID,
+		},
+	}
+}
+
 // ErrBulkTasksMustBeInSameProject represents a "ErrBulkTasksMustBeInSameProject" kind of error.
 type ErrBulkTasksMustBeInSameProject struct {
 	ShouldBeID int64

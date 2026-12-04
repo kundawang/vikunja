@@ -18,11 +18,16 @@ package apiv2
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
+	"time"
 
 	"code.vikunja.io/api/pkg/db"
+	"code.vikunja.io/api/pkg/events"
+	"code.vikunja.io/api/pkg/log"
 	"code.vikunja.io/api/pkg/models"
 	"code.vikunja.io/api/pkg/modules/humabridge"
 	"code.vikunja.io/api/pkg/web"
@@ -97,10 +102,11 @@ func RegisterTaskRoutes(api huma.API) {
 	Register(api, huma.Operation{
 		OperationID: "tasks-create",
 		Summary:     "Create a task",
-		Description: "Creates a task in the project from the URL. The authenticated user needs write access to that project and becomes the task's creator.",
-		Method:      "POST",
-		Path:        "/projects/{project}/tasks",
-		Tags:        tags,
+		Description: "Creates a task in the project from the URL. The authenticated user needs write access to that project and becomes the task's creator. " +
+			"Pass an `Idempotency-Key` header (up to 255 characters) to make the create project-scoped and persistent: the same key with the same request content returns the already-created task (HTTP 200 with `Idempotency-Replayed: true`), so network retries, two concurrent clients and a server restart never produce a duplicate. Reusing the same key with different content returns 409 Conflict with numeric error code 4043 and `details.existing_task_id`. Without the header the endpoint behaves as before and every call creates a task.",
+		Method: "POST",
+		Path:   "/projects/{project}/tasks",
+		Tags:   tags,
 	}, tasksCreate)
 
 	Register(api, huma.Operation{
@@ -242,11 +248,33 @@ func tasksReadByIndex(ctx context.Context, in *struct {
 	}, nil
 }
 
-func tasksCreate(ctx context.Context, in *struct {
-	Project int64  `path:"project" doc:"The numeric id of the project to create the task in."`
-	Format  string `query:"format" enum:"html,markdown" doc:"How rich-text fields are exchanged. See the API description."`
-	Body    models.Task
-}) (*singleBody[models.Task], error) {
+// tasksCreateIdempotencyMaxAttempts bounds the race/lock retry loop for a
+// keyed create. The unique index resolves most races on the first retry; the
+// extra passes absorb transient SQLite lock contention in tests and small
+// deployments.
+const tasksCreateIdempotencyMaxAttempts = 4
+
+// tasksCreateInput is the POST /projects/{project}/tasks request. The
+// Idempotency-Key header is optional; absent (or blank) means the legacy
+// non-idempotent create path.
+type tasksCreateInput struct {
+	Project        int64  `path:"project" doc:"The numeric id of the project to create the task in."`
+	Format         string `query:"format" enum:"html,markdown" doc:"How rich-text fields are exchanged. See the API description."`
+	IdempotencyKey string `header:"Idempotency-Key" maxLength:"255" doc:"A client-generated key that makes this create idempotent within the project. Same key plus same content replays the original task; same key with different content yields 409 (code 4043). Persisted server-side, so retries and restarts deduplicate."`
+	Body           models.Task
+}
+
+// tasksCreateOutput is the create response. Status is set explicitly: 201 for
+// a newly created task and 200 for an idempotent replay. The
+// Idempotency-Replayed header marks the replay. Body stays the bare Task, so
+// the wire shape is identical to the non-idempotent create.
+type tasksCreateOutput struct {
+	Status              int     `json:"-"`
+	IdempotencyReplayed *string `header:"Idempotency-Replayed" doc:"Set to \"true\" when the response replays a task created earlier under the same Idempotency-Key instead of creating a new one."`
+	Body                *models.Task
+}
+
+func tasksCreate(ctx context.Context, in *tasksCreateInput) (*tasksCreateOutput, error) {
 	a, err := authFromCtx(ctx)
 	if err != nil {
 		return nil, err
@@ -256,6 +284,106 @@ func tasksCreate(ctx context.Context, in *struct {
 	if err := convertToHTML(ctx, &task.Description); err != nil {
 		return nil, translateDomainError(err)
 	}
+
+	key := strings.TrimSpace(in.IdempotencyKey)
+	if key == "" {
+		return tasksCreatePlain(ctx, task, a)
+	}
+
+	contentHash := models.HashTaskCreateContent(task)
+
+	// Concurrent clients sharing a key race on the composite unique index.
+	// The claim row is inserted before the task in the same transaction, so
+	// the loser fails at the claim insert, rolls back (nothing else was
+	// written), and retries with a fresh transaction; the retry reads the
+	// winner's committed key row and replays or conflicts.
+	var outcome *models.TaskIdempotentCreateOutcome
+	for attempt := 0; attempt < tasksCreateIdempotencyMaxAttempts; attempt++ {
+		s := db.NewSession()
+
+		canCreate, err := task.CanCreate(s, a)
+		if err != nil {
+			_ = s.Rollback()
+			events.CleanupPending(s)
+			_ = s.Close()
+			return nil, translateDomainError(err)
+		}
+		if !canCreate {
+			_ = s.Rollback()
+			events.CleanupPending(s)
+			_ = s.Close()
+			log.Warningf("Tried to create while not having the permissions for it (User: %v)", a.GetID())
+			return nil, translateDomainError(handler.ErrGenericForbidden{})
+		}
+
+		outcome, err = models.CreateTaskWithIdempotencyKey(s, task, a, key, contentHash)
+		if err == nil {
+			if commitErr := s.Commit(); commitErr != nil {
+				events.CleanupPending(s)
+				_ = s.Close()
+				if attempt+1 < tasksCreateIdempotencyMaxAttempts && isTransientCreateDBError(commitErr) {
+					time.Sleep(tasksCreateRetryBackoff(attempt))
+					continue
+				}
+				return nil, translateDomainError(commitErr)
+			}
+			events.DispatchPending(ctx, s)
+			_ = s.Close()
+			break
+		}
+
+		_ = s.Rollback()
+		events.CleanupPending(s)
+		_ = s.Close()
+
+		var race *models.ErrTaskIdempotencyKeyRace
+		if errors.As(err, &race) || isTransientCreateDBError(err) {
+			if attempt+1 < tasksCreateIdempotencyMaxAttempts {
+				time.Sleep(tasksCreateRetryBackoff(attempt))
+				continue
+			}
+		}
+		return nil, translateDomainError(err)
+	}
+
+	if outcome == nil {
+		return nil, huma.Error500InternalServerError("could not create task with the provided idempotency key")
+	}
+
+	responseTask := outcome.Created
+	replayed := outcome.Replayed
+	if replayed {
+		// Load the stored task through the read pipeline so the replay body
+		// carries the same enriched shape (creator, identifier, …) as a
+		// fresh create/read response. Permission was already proven on the
+		// URL's project; DoReadOne re-checks via the task's project.
+		loaded := &models.Task{ID: outcome.Key.TaskID}
+		if _, err := handler.DoReadOne(ctx, loaded, a); err != nil {
+			return nil, translateDomainError(err)
+		}
+		responseTask = loaded
+	}
+
+	if err := addPositionsToTasks(responseTask); err != nil {
+		return nil, translateDomainError(err)
+	}
+	convertTasksToMarkdown(ctx, responseTask)
+
+	out := &tasksCreateOutput{Body: responseTask}
+	if replayed {
+		replayHeader := "true"
+		out.Status = http.StatusOK
+		out.IdempotencyReplayed = &replayHeader
+	} else {
+		out.Status = http.StatusCreated
+	}
+	return out, nil
+}
+
+// tasksCreatePlain preserves the historical create behavior for requests
+// without an Idempotency-Key: the generic DoCreate pipeline owns its
+// transaction, events and permission check.
+func tasksCreatePlain(ctx context.Context, task *models.Task, a web.Auth) (*tasksCreateOutput, error) {
 	if err := handler.DoCreate(ctx, task, a); err != nil {
 		return nil, translateDomainError(err)
 	}
@@ -263,7 +391,40 @@ func tasksCreate(ctx context.Context, in *struct {
 		return nil, translateDomainError(err)
 	}
 	convertTasksToMarkdown(ctx, task)
-	return &singleBody[models.Task]{Body: task}, nil
+	return &tasksCreateOutput{Status: http.StatusCreated, Body: task}, nil
+}
+
+// tasksCreateRetryBackoff is a short linear backoff between race/lock retries.
+func tasksCreateRetryBackoff(attempt int) time.Duration {
+	return time.Duration(10*(attempt+1)) * time.Millisecond
+}
+
+// isTransientCreateDBError classifies lock contention and serialization
+// failures worth retrying the whole keyed attempt for. Unique-constraint
+// losses on the idempotency key are wrapped as ErrTaskIdempotencyKeyRace and
+// handled by the same retry loop.
+func isTransientCreateDBError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	markers := []string{
+		"database is locked",       // SQLite SQLITE_BUSY
+		"database table is locked", // SQLite shared-cache SQLITE_LOCKED
+		"sqlite_busy",              // driver-level busy marker
+		"sqlstate 40001",           // PostgreSQL serialization failure
+		"sqlstate 40p01",           // PostgreSQL deadlock detected
+		"deadlock detected",        // PostgreSQL / generic
+		"error 1213",               // MySQL/MariaDB deadlock
+		"error 1205",               // MySQL/MariaDB lock wait timeout
+		"lock wait timeout exceeded",
+	}
+	for _, marker := range markers {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func addPositionsToTasks(tasks ...*models.Task) error {
