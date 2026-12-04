@@ -191,6 +191,17 @@ func TaskHandler(c *echo.Context) error {
 		return handlePropPatch(c, string(body), project, u, propPatchTask)
 	}
 
+	// MOVE is answered in-house (caldav-go has no MOVE dispatch and returns
+	// 501); it must run before the generic project-load error return so a MOVE
+	// at an unknown source project gets the CalDAV-style 404.
+	if c.Request().Method == "MOVE" {
+		moveUser, authErr := getBasicAuthUserFromContext(c)
+		if authErr != nil {
+			return echo.NewHTTPError(http.StatusInternalServerError, "Internal server error").Wrap(authErr)
+		}
+		return handleTaskMove(c, moveUser, project, err)
+	}
+
 	if err != nil {
 		return err
 	}
